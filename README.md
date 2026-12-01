@@ -34,9 +34,20 @@ Les réglages sont dans `HKCU\Software\CorbeilleDock`. Le démarrage automatique
 - Clic droit sur la barre des tâches Windows standard : la liste de raccourcis propose aussi « Vider la corbeille » et « Ouvrir la corbeille ». Ça peut ne pas apparaître dans un dock.
 - Ligne de commande : `CorbeilleDock.exe /vider` ou `CorbeilleDock.exe /ouvrir`.
 
+## Mises à jour
+
+Corbeille Dock regarde les [Releases](https://github.com/Ganonduff/CorbeilleDock/releases) de ce dépôt 20 secondes après son lancement, puis toutes les 12 heures. Quand une nouvelle version existe, son bouton clignote (dans MonDock, l'icône rebondit) et son menu propose **Installer Corbeille Dock x.y.z** : un clic la télécharge, remplace `CorbeilleDock.exe` et la relance. Tes réglages sont gardés.
+
+Dans le menu : *Chercher les mises à jour automatiquement* et *Chercher une mise à jour maintenant*. Seul ce qui est publié dans les Releases de ce dépôt est installé, en https depuis GitHub. Le dossier de `CorbeilleDock.exe` doit être modifiable (pas dans `Program Files`). `CorbeilleDock.exe /maj-auto` installe une mise à jour trouvée sans rien demander.
+
 ## Compiler
 
-C++17, Win32 seulement, aucune dépendance. Avec MinGW-w64 (Linux, ou MSYS2 sous Windows) : `./build.sh`.
+C++17, Win32 seulement, aucune dépendance.
+
+- **Sous Windows** : `powershell -ExecutionPolicy Bypass -File build.ps1`, avec [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw) (`clang++` dans le PATH, ou `$env:CLANG`) et `rc.exe` du Windows SDK (ou `$env:RC`).
+- **Sous Linux** (ou MSYS2) avec MinGW-w64 : `./build.sh`.
+
+Pour publier une version : changer `kVersion` dans `main.cpp` et la version dans `app.rc`, compiler, puis créer une Release `vX.Y.Z` avec `CorbeilleDock.exe` en pièce jointe.
 Fichiers : `main.cpp` (tout le code), `app.rc` (icône, manifeste, version), `app.manifest`, `icon.ico`.
 
 ## Licence

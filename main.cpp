@@ -26,10 +26,20 @@
 #include <dwmapi.h>
 #include <gdiplus.h>
 
+#include <winhttp.h>
+
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
+
+// Version de cet exe ; les mises à jour viennent des Releases GitHub.
+constexpr wchar_t kVersion[] = L"1.1.0";
+constexpr wchar_t kReleasesApi[] =
+    L"https://api.github.com/repos/Ganonduff/CorbeilleDock/releases/latest";
+constexpr char kAssetName[] = "/CorbeilleDock.exe";
 
 constexpr wchar_t kClassName[] = L"CorbeilleDock.Window";
 constexpr wchar_t kMutexName[] = L"Local\\CorbeilleDock.Instance";
@@ -42,11 +52,14 @@ enum : UINT {
     WM_APP_CLICK = WM_APP + 1,
     WM_APP_SHNOTIFY,
     WM_APP_REFRESH,
+    WM_APP_UPDATE_FOUND,  // lParam : UpdateInfo*
+    WM_APP_UPDATE_READY,  // lParam : std::wstring* (nullptr : échec)
 };
 
 enum : UINT_PTR {
     TIMER_POLL = 1,
     TIMER_DEBOUNCE = 2,
+    TIMER_UPDATE = 3,
 };
 
 enum : UINT {
@@ -58,6 +71,9 @@ enum : UINT {
     IDM_NOCONFIRM,
     IDM_STARTUP,
     IDM_QUIT,
+    IDM_UPDATE_INSTALL,
+    IDM_UPDATE_CHECK,
+    IDM_UPDATE_AUTO,
 };
 
 enum ClickAction : DWORD {
@@ -90,6 +106,18 @@ HICON g_bigFull = nullptr, g_smallFull = nullptr;
 HICON g_overlay = nullptr;
 
 ULONG_PTR g_gdiplusToken = 0;
+
+// Mises à jour
+struct UpdateInfo {
+    std::wstring version, url;
+    bool manual = false;
+};
+std::wstring g_updateVersion, g_updateUrl;
+bool g_updateBusy = false;
+bool g_restartAfterUpdate = false;
+bool g_autoInstall = false;  // /maj-auto : installe sans demander
+void InstallUpdate();
+void StartUpdateCheck(bool manual);
 
 // ---------------------------------------------------------------------------
 // Réglages (HKCU\Software\CorbeilleDock)
@@ -318,6 +346,13 @@ void ShowMenu() {
     const bool full = g_items > 0;
 
     HMENU menu = CreatePopupMenu();
+    if (!g_updateVersion.empty()) {
+        AppendMenuW(menu, MF_STRING | (g_updateBusy ? MF_GRAYED : 0), IDM_UPDATE_INSTALL,
+                    (g_updateBusy ? L"Téléchargement de Corbeille Dock " + g_updateVersion + L"..."
+                                  : L"Installer Corbeille Dock " + g_updateVersion)
+                        .c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
     std::wstring emptyLabel = full ? L"Vider la corbeille\t" + Describe()
                                    : std::wstring(L"La corbeille est vide");
     AppendMenuW(menu, MF_STRING | (full && !g_emptying ? 0 : MF_GRAYED),
@@ -337,6 +372,12 @@ void ShowMenu() {
                 L"Vider sans demander de confirmation");
     AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : 0),
                 IDM_STARTUP, L"Lancer au démarrage de Windows");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (ReadSetting(L"CheckUpdates", 1) ? MF_CHECKED : 0),
+                IDM_UPDATE_AUTO, L"Chercher les mises à jour automatiquement");
+    AppendMenuW(menu, MF_STRING, IDM_UPDATE_CHECK,
+                (L"Chercher une mise à jour maintenant (version " + std::wstring(kVersion) + L")")
+                    .c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quitter Corbeille Dock");
     SetMenuDefaultItem(menu, full ? IDM_EMPTY : IDM_OPEN, FALSE);
@@ -360,6 +401,11 @@ void ShowMenu() {
             break;
         case IDM_NOCONFIRM: WriteSetting(L"NoConfirm", noConfirm ? 0 : 1); break;
         case IDM_STARTUP: SetStartupEnabled(!IsStartupEnabled()); break;
+        case IDM_UPDATE_INSTALL: InstallUpdate(); break;
+        case IDM_UPDATE_CHECK: StartUpdateCheck(true); break;
+        case IDM_UPDATE_AUTO:
+            WriteSetting(L"CheckUpdates", ReadSetting(L"CheckUpdates", 1) ? 0 : 1);
+            break;
         case IDM_QUIT: DestroyWindow(g_wnd); break;
     }
 }
@@ -471,6 +517,175 @@ void RegisterBinNotifications() {
 }
 
 // ---------------------------------------------------------------------------
+// Mises à jour (Releases GitHub)
+
+// Télécharge une adresse https (redirections suivies) ; au plus maxBytes.
+bool HttpGet(const std::wstring& url, std::string& out, size_t maxBytes) {
+    out.clear();
+    wchar_t host[256] = L"", path[2048] = L"", extra[1024] = L"";
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = ARRAYSIZE(host);
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = ARRAYSIZE(path);
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = ARRAYSIZE(extra);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS)
+        return false;
+    bool ok = false;
+    HINTERNET session = WinHttpOpen(L"CorbeilleDock-maj", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return false;
+    WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+    HINTERNET conn = WinHttpConnect(session, host, uc.nPort, 0);
+    std::wstring object = std::wstring(path) + extra;
+    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", object.c_str(), nullptr,
+                                              WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                              WINHTTP_FLAG_SECURE)
+                         : nullptr;
+    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json, */*\r\n",
+                                  (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, size = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                            WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+            ok = true;
+            char buf[16384];
+            DWORD read = 0;
+            while (WinHttpReadData(req, buf, sizeof(buf), &read) && read) {
+                out.append(buf, read);
+                if (out.size() > maxBytes) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+// La valeur texte d'une clé JSON simple ("cle":"valeur"), à partir de pos.
+std::string JsonString(const std::string& json, const std::string& key, size_t& pos) {
+    std::string pat = "\"" + key + "\"";
+    size_t k = json.find(pat, pos);
+    if (k == std::string::npos) return {};
+    size_t q1 = json.find('"', json.find(':', k + pat.size()) + 1);
+    if (q1 == std::string::npos) return {};
+    size_t q2 = json.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    pos = q2 + 1;
+    return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+std::vector<int> ParseVersion(const std::wstring& v) {
+    std::vector<int> r;
+    int cur = -1;
+    for (wchar_t c : v) {
+        if (c >= L'0' && c <= L'9') {
+            cur = (cur < 0 ? 0 : cur) * 10 + (c - L'0');
+        } else if (cur >= 0) {
+            r.push_back(cur);
+            cur = -1;
+        }
+    }
+    if (cur >= 0) r.push_back(cur);
+    while (r.size() < 3) r.push_back(0);
+    return r;
+}
+
+void StartUpdateCheck(bool manual) {
+    std::thread([manual] {
+        std::string json;
+        UpdateInfo* found = nullptr;
+        if (HttpGet(kReleasesApi, json, 2 * 1024 * 1024)) {
+            size_t pos = 0;
+            std::string tag = JsonString(json, "tag_name", pos);
+            std::string url;
+            for (size_t p = 0;;) {
+                std::string u = JsonString(json, "browser_download_url", p);
+                if (u.empty()) break;
+                size_t n = strlen(kAssetName);
+                if (u.size() > n && u.compare(u.size() - n, std::string::npos, kAssetName) == 0)
+                    url = u;
+            }
+            std::wstring wtag(tag.begin(), tag.end()), wurl(url.begin(), url.end());
+            if (!tag.empty() && !url.empty() && ParseVersion(wtag) > ParseVersion(kVersion))
+                found = new UpdateInfo{wtag, wurl, manual};
+        }
+        if (found || manual) {
+            if (!found) found = new UpdateInfo{L"", L"", true};  // (à jour, ou hors ligne)
+            if (!PostMessageW(g_wnd, WM_APP_UPDATE_FOUND, 0, (LPARAM)found)) delete found;
+        }
+    }).detach();
+}
+
+void InstallUpdate() {
+    if (g_updateBusy || g_updateUrl.empty()) return;
+    g_updateBusy = true;
+    std::wstring url = g_updateUrl;
+    std::thread([url] {
+        std::string data;
+        std::wstring* path = nullptr;
+        // Un vrai exe Windows (en-tête « MZ ») d'une taille raisonnable.
+        if (HttpGet(url, data, 64 * 1024 * 1024) && data.size() > 50 * 1024 &&
+            data.compare(0, 2, "MZ") == 0) {
+            wchar_t tmp[MAX_PATH];
+            GetTempPathW(MAX_PATH, tmp);
+            std::wstring p = std::wstring(tmp) + L"CorbeilleDock-maj.exe";
+            HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &written, nullptr) &&
+                          written == data.size();
+                CloseHandle(f);
+                if (ok) path = new std::wstring(p);
+            }
+        }
+        if (!PostMessageW(g_wnd, WM_APP_UPDATE_READY, 0, (LPARAM)path)) delete path;
+    }).detach();
+}
+
+// Remplace l'exe par la nouvelle version et redémarre. (Windows permet de
+// renommer un exe en cours d'exécution, pas de l'écraser.)
+void ApplyUpdate(const std::wstring& newExe) {
+    std::wstring exe = ExePath(), old = exe + L".old";
+    DeleteFileW(old.c_str());
+    if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        MessageBoxW(nullptr,
+                    L"Corbeille Dock n'a pas pu se remplacer (dossier protégé ?).\n"
+                    L"Télécharge la nouvelle version depuis GitHub.",
+                    L"Corbeille Dock", MB_ICONWARNING);
+        return;
+    }
+    if (!MoveFileExW(newExe.c_str(), exe.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        MessageBoxW(nullptr, L"La mise à jour n'a pas pu être installée.", L"Corbeille Dock",
+                    MB_ICONWARNING);
+        return;
+    }
+    g_restartAfterUpdate = true;
+    DestroyWindow(g_wnd);  // la suite dans wWinMain, une fois tout fermé
+}
+
+// Fait clignoter le bouton (un dock comme MonDock fait rebondir l'icône).
+void FlashButton() {
+    FLASHWINFO fi{};
+    fi.cbSize = sizeof(fi);
+    fi.hwnd = g_wnd;
+    fi.dwFlags = FLASHW_TRAY;
+    fi.uCount = 3;
+    FlashWindowEx(&fi);
+}
+
+// ---------------------------------------------------------------------------
 
 LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_msgTaskbarCreated && g_msgTaskbarCreated) {
@@ -540,8 +755,59 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             Refresh(false);
             return 0;
 
+        case WM_APP_UPDATE_FOUND: {
+            std::unique_ptr<UpdateInfo> info((UpdateInfo*)lp);
+            if (info && !info->version.empty()) {
+                bool isNew = info->version != g_updateVersion;
+                g_updateVersion = info->version;
+                g_updateUrl = info->url;
+                if (g_autoInstall) {
+                    InstallUpdate();
+                } else if (info->manual) {
+                    if (MessageBoxW(nullptr,
+                                    (L"Corbeille Dock " + g_updateVersion +
+                                     L" est disponible (tu as la " + kVersion +
+                                     L").\n\nL'installer maintenant ?")
+                                        .c_str(),
+                                    L"Corbeille Dock", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                        InstallUpdate();
+                } else if (isNew) {
+                    FlashButton();  // le menu propose « Installer Corbeille Dock x.y.z »
+                }
+            } else if (info && info->manual) {
+                MessageBoxW(nullptr,
+                            (L"Corbeille Dock est à jour (version " + std::wstring(kVersion) +
+                             L").\n\n(Ou GitHub n'a pas pu être joint.)")
+                                .c_str(),
+                            L"Corbeille Dock", MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+
+        case WM_APP_UPDATE_READY: {
+            std::unique_ptr<std::wstring> path((std::wstring*)lp);
+            g_updateBusy = false;
+            if (path)
+                ApplyUpdate(*path);
+            else
+                MessageBoxW(nullptr, L"La mise à jour n'a pas pu être téléchargée.",
+                            L"Corbeille Dock", MB_ICONWARNING);
+            return 0;
+        }
+
         case WM_TIMER:
+            if (wp == TIMER_UPDATE) {
+                // Au démarrage (après 20 s), puis toutes les 12 heures.
+                SetTimer(wnd, TIMER_UPDATE, 12 * 60 * 60 * 1000, nullptr);
+                if (ReadSetting(L"CheckUpdates", 1)) StartUpdateCheck(false);
+                return 0;
+            }
             if (wp == TIMER_DEBOUNCE) KillTimer(wnd, TIMER_DEBOUNCE);
+            if (wp == TIMER_POLL) {  // reste d'une mise à jour, une fois l'ancienne fermée
+                std::wstring old = ExePath() + L".old";
+                if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES)
+                    DeleteFileW(old.c_str());
+            }
             Refresh(false);
             return 0;
 
@@ -586,12 +852,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    // Une seule instance.
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CoUninitialize();
-        return 0;
+    // Une seule instance. Après une mise à jour, l'ancienne version finit de
+    // se fermer : on l'attend.
+    const bool afterUpdate = arg == L"/apres-maj";
+    g_autoInstall = arg == L"/maj-auto";
+    HANDLE mutex = nullptr;
+    for (int tries = 0;; tries++) {
+        mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        if (mutex) CloseHandle(mutex);
+        mutex = nullptr;
+        if (!afterUpdate || tries >= 50) {
+            CoUninitialize();
+            return 0;
+        }
+        Sleep(200);
     }
+    DeleteFileW((ExePath() + L".old").c_str());  // reste d'une mise à jour
 
     Gdiplus::GdiplusStartupInput gdiInput;
     Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiInput, nullptr);
@@ -635,6 +912,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Refresh(true);
     RegisterBinNotifications();
     SetTimer(g_wnd, TIMER_POLL, 3000, nullptr);  // filet de sécurité
+    SetTimer(g_wnd, TIMER_UPDATE, g_autoInstall ? 2000 : 20000, nullptr);
     BuildJumpList();
 
     MSG msg;
@@ -648,5 +926,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Gdiplus::GdiplusShutdown(g_gdiplusToken);
     if (mutex) CloseHandle(mutex);
     CoUninitialize();
+    if (g_restartAfterUpdate) {  // lance la nouvelle version
+        std::wstring exe = ExePath();
+        std::wstring cmd = L"\"" + exe + L"\" /apres-maj";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                           nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
     return 0;
 }
