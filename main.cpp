@@ -1,7 +1,7 @@
 // Corbeille Dock
-// Une petite appli qui met la Corbeille dans la barre des tâches / le dock
-// (Mac Island & Dock) : icône vide ou pleine, pastille avec le nombre
-// d'éléments, et un clic pour ouvrir ou vider.
+// Une petite appli qui met la Corbeille dans la barre des tâches de Windows
+// (ou un dock qui s'en sert, comme Mac Island & Dock de Windhawk) : icône vide
+// ou pleine, pastille avec le nombre d'éléments, et un clic pour ouvrir ou vider.
 //
 // Principe : une fenêtre invisible (transparente, hors écran) qui reste
 // toujours réduite. Elle a donc un bouton dans la barre des tâches. Quand on
@@ -187,9 +187,9 @@ void LoadStockIcon(SHSTOCKICONID id, HICON* big, HICON* small) {
     }
 }
 
-// La pastille rouge avec le nombre, façon macOS. Dessinée en 64 px : le dock
-// de Mac Island & Dock l'affiche nette (les icônes de superposition de plus
-// de 16 px sont gardées à leur taille).
+// La pastille rouge avec le nombre, façon macOS. Dessinée en 64 px : un dock
+// qui agrandit les icônes (comme Mac Island & Dock) l'affiche nette (les icônes
+// de superposition de plus de 16 px sont gardées à leur taille).
 HICON MakeBadge(LONGLONG count) {
     const int S = 64;
     Gdiplus::Bitmap bmp(S, S, PixelFormat32bppARGB);
