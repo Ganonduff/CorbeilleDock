@@ -36,3 +36,7 @@ Les réglages sont dans `HKCU\Software\CorbeilleDock`. Le démarrage automatique
 
 C++17, Win32 seulement, aucune dépendance. Avec MinGW-w64 (Linux, ou MSYS2 sous Windows) : `./build.sh`.
 Fichiers : `main.cpp` (tout le code), `app.rc` (icône, manifeste, version), `app.manifest`, `icon.ico`.
+
+## Licence
+
+MIT : tu peux utiliser, modifier et partager ce code librement (voir [LICENSE](LICENSE)).
